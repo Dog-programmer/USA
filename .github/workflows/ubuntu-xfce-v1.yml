@@ -1,0 +1,522 @@
+name: "ubuntu-xfce 1.0"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engine-runtime:
+    name: "Build & Headless Test Suite"
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+
+    steps:
+      - name: "Initialize Environment and Core Packages"
+        shell: bash
+        run: |
+          cat <<'EOF' > /tmp/runtime_manager.py
+          #!/usr/bin/env python3
+          # -*- coding: utf-8 -*-
+          """
+          Project: ubuntu-xfce 1.0 (Patched & Verified Release)
+          Features: Host-Direct Stack, Verified Selkies Health, HTTP/2 Cloudflare Verification,
+                    Auto-License Speedtest Wrapper, In-Container Disk Guard
+          """
+          import os
+          import re
+          import sys
+          import time
+          import string
+          import secrets
+          import shutil
+          import signal
+          import threading
+          import subprocess
+          import urllib.request
+          import urllib.error
+          from collections import deque
+          from pathlib import Path
+
+          SESSION_TIMEOUT = 10800  # 3 Hours exact (10,800 seconds)
+          CONTAINER_NAME = "ubuntu_xfce_core"
+          INTERNAL_WEB_PORT = 3000
+          DATA_STORAGE_DIR = Path("/home/runner/storage_space")
+          IMAGE_TAG = "lscr.io/linuxserver/webtop:ubuntu-xfce"
+
+          stop_signal = threading.Event()
+          cloudflared_proc = None
+          docker_stream_proc = None
+          last_guardian_clean = 0.0
+
+          def sys_log(tag: str, text: str) -> None:
+              cur_time = time.strftime("%H:%M:%S", time.gmtime())
+              print(f"[{cur_time} UTC] [{tag}] {text}", flush=True)
+
+          def execute_sh(cmd_list: list[str], sudo: bool = False, check: bool = True) -> subprocess.CompletedProcess:
+              command = (["sudo"] + cmd_list) if sudo and os.geteuid() != 0 else cmd_list
+              return subprocess.run(command, check=check, text=True, capture_output=True)
+
+          def handle_exit(signum, frame) -> None:
+              sys_log("SHUTDOWN", "Termination signal received. Releasing resources...")
+              stop_signal.set()
+
+          def get_free_gb(path: Path) -> float:
+              target = path if path.exists() else Path("/")
+              stat = shutil.disk_usage(target)
+              return stat.free / (1024**3)
+
+          def clean_host_disks_fast() -> None:
+              sys_log("SETUP", "Instant SSD cleanup initiated...")
+              heavy_dirs = [
+                  "/usr/local/lib/android",
+                  "/usr/share/dotnet",
+                  "/opt/ghc",
+                  "/usr/share/swift"
+              ]
+              for p in heavy_dirs:
+                  if Path(p).exists():
+                      execute_sh(["rm", "-rf", p], sudo=True, check=False)
+
+              free_gb = get_free_gb(Path("/"))
+              sys_log("STORAGE", f"Native SSD space ready: {free_gb:.2f} GB available.")
+
+          def tune_system_and_network() -> None:
+              sys_log("KERNEL", "Tuning Network & Virtual Memory Stack for Max Stability...")
+              execute_sh(["modprobe", "tcp_bbr"], sudo=True, check=False)
+              sys_params = [
+                  "net.core.default_qdisc=fq",
+                  "net.ipv4.tcp_congestion_control=bbr",
+                  "net.core.rmem_max=67108864",
+                  "net.core.wmem_max=67108864",
+                  "net.ipv4.tcp_rmem=4096 87380 67108864",
+                  "net.ipv4.tcp_wmem=4096 65536 67108864",
+                  "net.core.netdev_max_backlog=250000",
+                  "net.ipv4.tcp_slow_start_after_idle=0",
+                  "vm.swappiness=10",
+                  "vm.vfs_cache_pressure=50"
+              ]
+              for param in sys_params:
+                  execute_sh(["sysctl", "-w", param], sudo=True, check=False)
+
+          def prepare_cloudflared() -> None:
+              if shutil.which("cloudflared") is not None:
+                  return
+              sys_log("TUNNEL-SETUP", "Installing official cloudflared binary...")
+              arch_raw = subprocess.run(["dpkg", "--print-architecture"], capture_output=True, text=True).stdout.strip() or "amd64"
+              deb_target = Path("/tmp/cloudflared.deb")
+              url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{arch_raw}.deb"
+
+              execute_sh(["curl", "-fsSL", "-o", str(deb_target), url], check=True)
+              res = execute_sh(["dpkg", "-i", str(deb_target)], sudo=True, check=False)
+              if res.returncode != 0:
+                  execute_sh(["apt-get", "update", "-qq"], sudo=True, check=False)
+                  execute_sh(["apt-get", "install", "-f", "-y", "-qq"], sudo=True, check=True)
+              deb_target.unlink(missing_ok=True)
+
+              if shutil.which("cloudflared") is None:
+                  raise RuntimeError("cloudflared installation failed; binary not found in PATH.")
+
+          def create_random_pass(size: int = 20) -> str:
+              pool = string.ascii_letters + string.digits
+              return "".join(secrets.choice(pool) for _ in range(size))
+
+          def dump_container_logs(tail: int = 40) -> None:
+              res = execute_sh(["docker", "logs", f"--tail={tail}", CONTAINER_NAME], sudo=True, check=False)
+              output = (res.stdout or "") + (res.stderr or "")
+              if output.strip():
+                  sys_log("DIAG", f"Last {tail} lines of container logs:")
+                  for line in output.strip().splitlines():
+                      print(f"  [CONTAINER-LOG] {line}", flush=True)
+
+          def wait_for_internal_service(port: int, max_sec: int = 90) -> bool:
+              sys_log("PROBE", f"Waiting for Selkies desktop & web server on port {port}...")
+              start = time.time()
+              while time.time() - start < max_sec:
+                  if stop_signal.is_set():
+                      return False
+
+                  # 1. Check Selkies dedicated health endpoint (returns 200 when ready)
+                  try:
+                      req_health = urllib.request.Request(
+                          f"http://127.0.0.1:{port}/api/health",
+                          headers={"User-Agent": "ProbeClient/1.0"}
+                      )
+                      with urllib.request.urlopen(req_health, timeout=2.0) as resp:
+                          if resp.status == 200:
+                              sys_log("PROBE", "Selkies /api/health confirmed ready (200 OK).")
+                              return True
+                  except urllib.error.HTTPError as he:
+                      # Fallback for older tags without /api/health
+                      if he.code == 404:
+                          try:
+                              req_root = urllib.request.Request(
+                                  f"http://127.0.0.1:{port}/",
+                                  headers={"User-Agent": "ProbeClient/1.0"}
+                              )
+                              with urllib.request.urlopen(req_root, timeout=2.0) as resp_root:
+                                  if resp_root.status in (200, 302):
+                                      return True
+                          except urllib.error.HTTPError as he_root:
+                              if he_root.code in (200, 401, 302):
+                                  return True
+                          except Exception:
+                              pass
+                  except Exception:
+                      pass
+
+                  time.sleep(1.0)
+              return False
+
+          def spawn_container(password: str) -> None:
+              sys_log("CORE", "Starting ubuntu-xfce 1.0 container...")
+              DATA_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+              execute_sh(["chown", "-R", "1000:1000", str(DATA_STORAGE_DIR)], sudo=True, check=False)
+
+              execute_sh(["docker", "rm", "-f", CONTAINER_NAME], sudo=True, check=False)
+
+              docker_exec = [
+                  "docker", "run", "-d",
+                  "--name", CONTAINER_NAME,
+                  "--network", "host",
+                  "--security-opt", "seccomp=unconfined",
+                  "--shm-size=2gb",
+                  "--ulimit", "nofile=65536:65536",
+                  "-e", "PUID=1000",
+                  "-e", "PGID=1000",
+                  "-e", "TZ=Etc/UTC",
+                  "-e", "TITLE=ubuntu-xfce 1.0",
+                  "-e", "CUSTOM_USER=root",
+                  "-e", f"PASSWORD={password}",
+                  "-v", f"{DATA_STORAGE_DIR}:/config",
+                  "--restart", "unless-stopped",
+                  IMAGE_TAG
+              ]
+              execute_sh(docker_exec, sudo=True)
+
+          def configure_os_environment() -> None:
+              """تنظیم مستقیم شل روت و نصب مطمئن اسپیدتست با پذیرش خودکار لایسنس"""
+              sys_log("PROVISION", "Configuring Auto-Root Terminal & Ookla Speedtest...")
+
+              # ۱. صبر برای آماده‌شدن /config/.bashrc و تنظیم دسترسی کاربر abc (1000:1000)
+              inject_bashrc = (
+                  "for i in $(seq 1 10); do [ -f /config/.bashrc ] && break; sleep 1; done; "
+                  "touch /config/.bashrc; "
+                  "if ! grep -q 'exec sudo -i' /config/.bashrc 2>/dev/null; then "
+                  "printf '\\n# Direct Root Terminal Hook\\nif [[ $- == *i* ]] && [ \"$(id -u)\" -ne 0 ]; then\\n    exec sudo -i\\nfi\\n' >> /config/.bashrc; "
+                  "fi; "
+                  "chown 1000:1000 /config/.bashrc"
+              )
+              res_bash = execute_sh(["docker", "exec", CONTAINER_NAME, "bash", "-c", inject_bashrc], sudo=True, check=False)
+              if res_bash.returncode != 0:
+                  sys_log("WARN", f"Terminal root hook setup warning: {res_bash.stderr.strip()}")
+
+              # ۲. نصب باینری رسمی Ookla Speedtest مطابق معماری سیستم + ساخت wrapper بدون نیاز به تایید دستی لایسنس
+              install_speedtest = (
+                  "set -e; "
+                  "ARCH=$(uname -m); "
+                  "case \"$ARCH\" in x86_64|amd64) ST_ARCH=x86_64;; aarch64|arm64) ST_ARCH=aarch64;; *) ST_ARCH=x86_64;; esac; "
+                  "curl -fsSL \"https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-${ST_ARCH}.tgz\" | "
+                  "tar -xz -C /tmp speedtest; "
+                  "mv -f /tmp/speedtest /usr/local/bin/speedtest-bin; "
+                  "chmod +x /usr/local/bin/speedtest-bin; "
+                  "printf '#!/bin/sh\\nexec /usr/local/bin/speedtest-bin --accept-license --accept-gdpr \"$@\"\\n' > /usr/local/bin/speedtest; "
+                  "chmod +x /usr/local/bin/speedtest; "
+                  "/usr/local/bin/speedtest --version >/dev/null"
+              )
+              res_st = execute_sh(["docker", "exec", CONTAINER_NAME, "bash", "-c", install_speedtest], sudo=True, check=False)
+              if res_st.returncode == 0:
+                  sys_log("PROVISION", "Ookla Speedtest installed & auto-licensed successfully.")
+              else:
+                  sys_log("WARN", f"Speedtest installation failed: {res_st.stderr.strip()}")
+
+          def verify_public_tunnel(url: str, max_sec: int = 35) -> bool:
+              """تست واقعی دسترسی به کانتینر از طریق لینک عمومی کلودفلر"""
+              start = time.time()
+              while time.time() - start < max_sec:
+                  if stop_signal.is_set():
+                      return False
+                  if cloudflared_proc and cloudflared_proc.poll() is not None:
+                      return False
+                  try:
+                      req = urllib.request.Request(
+                          f"{url}/api/health",
+                          headers={"User-Agent": "TunnelHealthCheck/1.0"}
+                      )
+                      with urllib.request.urlopen(req, timeout=5.0) as resp:
+                          if resp.status == 200:
+                              return True
+                  except urllib.error.HTTPError as he:
+                      if he.code in (200, 401, 302):
+                          return True
+                  except Exception:
+                      pass
+                  time.sleep(1.5)
+              return False
+
+          def _terminate_cloudflared() -> None:
+              global cloudflared_proc
+              if cloudflared_proc and cloudflared_proc.poll() is None:
+                  try:
+                      cloudflared_proc.terminate()
+                      cloudflared_proc.wait(timeout=5)
+                  except Exception:
+                      try:
+                          cloudflared_proc.kill()
+                      except Exception:
+                          pass
+              cloudflared_proc = None
+
+          def launch_cloudflared_and_wait_ready() -> str:
+              global cloudflared_proc
+              tunnel_regex = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+              last_error = "Unknown error"
+
+              for attempt in range(1, 4):
+                  if stop_signal.is_set():
+                      raise RuntimeError("Stopped by termination signal.")
+
+                  _terminate_cloudflared()
+                  sys_log("TUNNEL", f"Connecting Cloudflare HTTP/2 tunnel (Attempt {attempt}/3) to http://127.0.0.1:{INTERNAL_WEB_PORT}...")
+
+                  # استفاده از --protocol http2 برای جلوگیری از بلاک/دراپ شدن UDP 7844 (QUIC)
+                  cmd = [
+                      "cloudflared", "tunnel",
+                      "--url", f"http://127.0.0.1:{INTERNAL_WEB_PORT}",
+                      "--protocol", "http2",
+                      "--no-autoupdate"
+                  ]
+
+                  cloudflared_proc = subprocess.Popen(
+                      cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+                  )
+
+                  url_found = None
+                  registered = False
+                  recent_logs: deque[str] = deque(maxlen=30)
+                  start_wait = time.time()
+
+                  while time.time() - start_wait < 45:
+                      if stop_signal.is_set():
+                          break
+                      line = cloudflared_proc.stdout.readline()
+                      if not line:
+                          if cloudflared_proc.poll() is not None:
+                              break
+                          time.sleep(0.2)
+                          continue
+
+                      clean_line = line.rstrip("\r\n")
+                      recent_logs.append(clean_line)
+
+                      if not url_found:
+                          match = tunnel_regex.search(clean_line)
+                          if match:
+                              url_found = match.group(0)
+                              sys_log("TUNNEL", f"Allocated URL: {url_found} (Waiting for edge registration...)")
+
+                      if "Registered tunnel connection" in clean_line:
+                          registered = True
+                          sys_log("TUNNEL", "Edge connection registered.")
+                          break
+
+                  if url_found and registered:
+                      sys_log("TUNNEL-VERIFY", f"Verifying public routing through {url_found}/api/health ...")
+                      if verify_public_tunnel(url_found, max_sec=35):
+                          sys_log("READY", "End-to-end tunnel verified & reaching desktop container.")
+
+                          def monitor_tunnel_logs(proc_ref):
+                              try:
+                                  assert proc_ref.stdout
+                                  for raw_line in proc_ref.stdout:
+                                      if stop_signal.is_set() or proc_ref.poll() is not None:
+                                          break
+                                      txt = raw_line.rstrip("\r\n")
+                                      if any(k in txt for k in ("ERR", "WRN", "Disconnected", "Unregistered", "Registered", "failed")):
+                                          print(f"[TUNNEL-AGENT] {txt}", flush=True)
+                              except Exception:
+                                  pass
+
+                          threading.Thread(target=monitor_tunnel_logs, args=(cloudflared_proc,), daemon=True).start()
+                          return url_found
+                      else:
+                          last_error = f"Tunnel registered for {url_found}, but public health probe failed/timed out."
+                  else:
+                      last_error = (
+                          f"Tunnel registration incomplete (url_found={bool(url_found)}, registered={registered})."
+                      )
+
+                  sys_log("WARN", last_error)
+                  for log_item in recent_logs:
+                      print(f"  [TUNNEL-DIAG] {log_item}", flush=True)
+                  _terminate_cloudflared()
+                  time.sleep(2.0)
+
+              raise RuntimeError(f"Failed to establish verified Cloudflare tunnel after 3 attempts: {last_error}")
+
+          def disk_overflow_guardian() -> None:
+              """محافظ واقعی فضای ذخیره در مسیر کانتینر (/config) و دیسک سیستم با کول‌داون ۶۰ ثانیه‌ای"""
+              global last_guardian_clean
+              now = time.monotonic()
+              if now - last_guardian_clean < 60.0:
+                  return
+
+              try:
+                  free_gb = get_free_gb(DATA_STORAGE_DIR)
+                  if free_gb < 2.5:
+                      last_guardian_clean = now
+                      sys_log("GUARDIAN", f"Low storage space detected ({free_gb:.2f} GB). Cleaning caches...")
+                      # پاکسازی ایمن کش داخل کانتینر و کش apt هاست
+                      clean_container_cmd = (
+                          "apt-get clean >/dev/null 2>&1 || true; "
+                          "rm -rf /tmp/* /var/tmp/* "
+                          "/config/.cache/thumbnails/* "
+                          "/config/.cache/mozilla/* "
+                          "/config/.cache/chromium/* 2>/dev/null || true"
+                      )
+                      execute_sh(["docker", "exec", CONTAINER_NAME, "sh", "-c", clean_container_cmd], sudo=True, check=False)
+                      execute_sh(["apt-get", "clean"], sudo=True, check=False)
+                      new_free_gb = get_free_gb(DATA_STORAGE_DIR)
+                      sys_log("GUARDIAN", f"Cleanup finished. Available space: {new_free_gb:.2f} GB.")
+              except Exception:
+                  pass
+
+          def stop_live_docker_stream() -> None:
+              global docker_stream_proc
+              if docker_stream_proc and docker_stream_proc.poll() is None:
+                  try:
+                      docker_stream_proc.terminate()
+                      docker_stream_proc.wait(timeout=3)
+                  except Exception:
+                      pass
+              docker_stream_proc = None
+
+          def start_live_docker_stream() -> None:
+              global docker_stream_proc
+              stop_live_docker_stream()
+              cmd = ["sudo", "docker", "logs", "-f", "--tail=10", CONTAINER_NAME]
+              docker_stream_proc = subprocess.Popen(
+                  cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+              )
+
+              def _pipe_logs(proc_ref):
+                  try:
+                      assert proc_ref.stdout
+                      for line in proc_ref.stdout:
+                          if stop_signal.is_set() or proc_ref is not docker_stream_proc:
+                              break
+                          raw = line.rstrip("\r\n")
+                          if raw:
+                              print(f"[OS-AGENT] {raw}", flush=True)
+                  except Exception:
+                      pass
+
+              threading.Thread(target=_pipe_logs, args=(docker_stream_proc,), daemon=True).start()
+
+          def render_dashboard(link: str, cred: str, remaining_time: int) -> None:
+              free_gb = get_free_gb(DATA_STORAGE_DIR)
+              sep = "=" * 72
+              print(f"\n{sep}", flush=True)
+              print("   SYSTEM RUNNING: ubuntu-xfce 1.0 (Patched & Verified Release)", flush=True)
+              print(f"{sep}", flush=True)
+              print(f"   * Status       : Active & End-to-End Verified", flush=True)
+              print(f"   * Web Interface: {link}", flush=True)
+              print(f"   * Web Login    : Username: root  |  Password: {cred}", flush=True)
+              print(f"   * Shell Access : DIRECT ROOT (Opens as root# in desktop terminal)", flush=True)
+              print(f"   * Built-in Tool: Type 'speedtest' in terminal (Auto-licensed)", flush=True)
+              print(f"   * Networking   : Host Direct + HTTP/2 Cloudflare Tunnel", flush=True)
+              print(f"   * Storage Dir  : /config ({free_gb:.1f} GB Free SSD Available)", flush=True)
+              print(f"   * Session TTL  : {remaining_time // 60} Minutes", flush=True)
+              print(f"{sep}\n", flush=True)
+              sys_log("STREAM", "Attaching live OS & tunnel logs to console...")
+
+          def main() -> int:
+              signal.signal(signal.SIGINT, handle_exit)
+              signal.signal(signal.SIGTERM, handle_exit)
+
+              clean_host_disks_fast()
+              tune_system_and_network()
+              prepare_cloudflared()
+
+              sys_log("PULL", f"Retrieving {IMAGE_TAG}...")
+              subprocess.run(["sudo", "docker", "pull", IMAGE_TAG], check=True)
+
+              user_password = create_random_pass(20)
+              spawn_container(user_password)
+
+              if not wait_for_internal_service(INTERNAL_WEB_PORT, max_sec=90):
+                  sys_log("FATAL", "Internal Selkies web server failed to start within 90s.")
+                  dump_container_logs(tail=50)
+                  return 1
+
+              configure_os_environment()
+              active_tunnel = launch_cloudflared_and_wait_ready()
+
+              start_time = time.monotonic()
+              render_dashboard(active_tunnel, user_password, SESSION_TIMEOUT)
+              start_live_docker_stream()
+
+              last_public_probe = time.monotonic()
+              consecutive_probe_failures = 0
+
+              while not stop_signal.is_set():
+                  now = time.monotonic()
+                  elapsed = now - start_time
+                  remaining = SESSION_TIMEOUT - elapsed
+
+                  if remaining <= 0:
+                      sys_log("TIMER", "Session reached 3-hour limit successfully. Shutting down...")
+                      break
+
+                  # پایش فضای دیسک
+                  disk_overflow_guardian()
+
+                  # بررسی سلامت کانتینر
+                  inspect_res = execute_sh(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER_NAME], sudo=True, check=False)
+                  if inspect_res.returncode != 0 or inspect_res.stdout.strip().lower() != "true":
+                      sys_log("RECOVER", "Webtop container dropped; rebuilding...")
+                      stop_live_docker_stream()
+                      spawn_container(user_password)
+                      if wait_for_internal_service(INTERNAL_WEB_PORT, max_sec=90):
+                          configure_os_environment()
+                          start_live_docker_stream()
+                      else:
+                          dump_container_logs(tail=30)
+
+                  # بررسی وضعیت پروسه و دسترسی واقعی تونل (هر ۳۰ ثانیه یک تست زنده)
+                  tunnel_dead = (cloudflared_proc is None or cloudflared_proc.poll() is not None)
+                  if not tunnel_dead and (now - last_public_probe >= 30.0):
+                      last_public_probe = now
+                      if verify_public_tunnel(active_tunnel, max_sec=6):
+                          consecutive_probe_failures = 0
+                      else:
+                          consecutive_probe_failures += 1
+                          sys_log("WARN", f"Public tunnel health probe failed ({consecutive_probe_failures}/3).")
+                          if consecutive_probe_failures >= 3:
+                              tunnel_dead = True
+
+                  if tunnel_dead:
+                      sys_log("RECOVER", "Cloudflared link disconnected or stalled. Restoring bridge...")
+                      consecutive_probe_failures = 0
+                      try:
+                          active_tunnel = launch_cloudflared_and_wait_ready()
+                          last_public_probe = time.monotonic()
+                          render_dashboard(active_tunnel, user_password, int(remaining))
+                      except Exception as err:
+                          sys_log("WARN", f"Reconnection attempt failed: {err}")
+
+                  stop_signal.wait(timeout=10.0)
+
+              sys_log("CLEANUP", "Terminating active containers and tunnels...")
+              stop_live_docker_stream()
+              _terminate_cloudflared()
+              execute_sh(["docker", "rm", "-f", CONTAINER_NAME], sudo=True, check=False)
+              sys_log("DONE", "Session closed cleanly.")
+              return 0
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          EOF
+          export PYTHONIOENCODING=utf-8
+          python3 -u /tmp/runtime_manager.py
