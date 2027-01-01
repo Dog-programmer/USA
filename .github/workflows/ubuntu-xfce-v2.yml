@@ -20,9 +20,10 @@ jobs:
           #!/usr/bin/env python3
           # -*- coding: utf-8 -*-
           """
-          Project: ubuntu-xfce 2.0 (Optimized & Verified Release)
-          Features: Host-Direct Stack, AppArmor/Seccomp Unconfined, Active XFCE Session Self-Heal,
-                    Full Boot Logs, HTTP/2 Verified Cloudflare Tunnel, Auto-License Speedtest
+          Project: ubuntu-xfce 2.0 (Final Resilient & Isolated Release)
+          Features: Isolated Docker Bridge (127.0.0.1:3000), Auto-Partition Max Disk,
+                    OOM/Swap Protection, Crash-Proof Main Loop, Server Telemetry Dashboard,
+                    Active XFCE Self-Heal, HTTP/2 Verified Cloudflare Tunnel, Auto Speedtest
           """
           import os
           import re
@@ -43,13 +44,16 @@ jobs:
           SESSION_TIMEOUT = 10800  # 3 Hours exact (10,800 seconds)
           CONTAINER_NAME = "ubuntu_xfce_core"
           INTERNAL_WEB_PORT = 3000
-          DATA_STORAGE_DIR = Path("/home/runner/storage_space")
           IMAGE_TAG = "lscr.io/linuxserver/webtop:ubuntu-xfce"
+
+          DATA_STORAGE_DIR = Path("/home/runner/storage_space")
+          SWAP_FILE_PATH = Path("/swapfile_runtime")
 
           stop_signal = threading.Event()
           cloudflared_proc = None
           docker_stream_proc = None
           last_guardian_clean = 0.0
+          created_swap_file = False
 
           def sys_log(tag: str, text: str) -> None:
               cur_time = time.strftime("%H:%M:%S", time.gmtime())
@@ -60,28 +64,139 @@ jobs:
               return subprocess.run(command, check=check, text=True, capture_output=True)
 
           def handle_exit(signum, frame) -> None:
-              sys_log("SHUTDOWN", "Termination signal received. Releasing resources...")
+              sys_log("SHUTDOWN", "Termination signal received. Releasing resources cleanly...")
               stop_signal.set()
 
-          def get_free_gb(path: Path) -> float:
+          def get_disk_stats(path: Path) -> tuple[float, float, float]:
               target = path if path.exists() else Path("/")
               stat = shutil.disk_usage(target)
-              return stat.free / (1024**3)
+              gb = 1024**3
+              return stat.total / gb, stat.used / gb, stat.free / gb
+
+          def get_memory_info() -> dict[str, float]:
+              info = {"mem_total_gb": 0.0, "mem_avail_gb": 0.0, "swap_total_gb": 0.0, "swap_free_gb": 0.0}
+              try:
+                  raw = Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore")
+                  kv = {}
+                  for line in raw.splitlines():
+                      if ":" in line:
+                          k, v = line.split(":", 1)
+                          num = v.strip().split()[0]
+                          if num.isdigit():
+                              kv[k.strip()] = int(num)  # kB
+                  kb_to_gb = 1024**2
+                  info["mem_total_gb"] = kv.get("MemTotal", 0) / kb_to_gb
+                  info["mem_avail_gb"] = kv.get("MemAvailable", kv.get("MemFree", 0)) / kb_to_gb
+                  info["swap_total_gb"] = kv.get("SwapTotal", 0) / kb_to_gb
+                  info["swap_free_gb"] = kv.get("SwapFree", 0) / kb_to_gb
+              except Exception:
+                  pass
+              return info
+
+          def get_cpu_info() -> tuple[int, str, float]:
+              cores = os.cpu_count() or 1
+              model = "Unknown CPU"
+              load_1m = 0.0
+              try:
+                  for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                      if line.lower().startswith("model name"):
+                          model = line.split(":", 1)[1].strip()
+                          break
+              except Exception:
+                  pass
+              try:
+                  load_1m = os.getloadavg()[0]
+              except Exception:
+                  pass
+              return cores, model, load_1m
+
+          def get_public_ip() -> str:
+              for endpoint in ("https://api.ipify.org", "https://ifconfig.me/ip"):
+                  try:
+                      req = urllib.request.Request(endpoint, headers={"User-Agent": "curl/8.0"})
+                      with urllib.request.urlopen(req, timeout=3.0) as resp:
+                          ip_val = resp.read().decode("utf-8", errors="ignore").strip()
+                          if ip_val and len(ip_val) <= 64:
+                              return ip_val
+                  except Exception:
+                      pass
+              return "Unavailable"
+
+          def set_oom_score_adj(pid: int | str, score: int) -> None:
+              try:
+                  execute_sh(["sh", "-c", f"echo {score} > /proc/{pid}/oom_score_adj"], sudo=True, check=False)
+              except Exception:
+                  pass
 
           def clean_host_disks_fast() -> None:
-              sys_log("SETUP", "Instant SSD cleanup initiated...")
+              sys_log("SETUP", "Deep SSD cleanup initiated for maximum container/download space...")
               heavy_dirs = [
                   "/usr/local/lib/android",
                   "/usr/share/dotnet",
                   "/opt/ghc",
-                  "/usr/share/swift"
+                  "/usr/share/swift",
+                  "/usr/local/share/powershell",
+                  "/usr/local/share/chromium",
+                  "/usr/share/kotlinc",
+                  "/usr/share/rust",
+                  "/usr/local/lib/node_modules",
               ]
               for p in heavy_dirs:
                   if Path(p).exists():
                       execute_sh(["rm", "-rf", p], sudo=True, check=False)
 
-              free_gb = get_free_gb(Path("/"))
-              sys_log("STORAGE", f"Native SSD space ready: {free_gb:.2f} GB available.")
+              execute_sh(["apt-get", "clean"], sudo=True, check=False)
+              execute_sh(["docker", "system", "prune", "-af"], sudo=True, check=False)
+
+              _, _, free_root = get_disk_stats(Path("/"))
+              sys_log("STORAGE", f"Root SSD space after cleanup: {free_root:.2f} GB available.")
+
+          def select_best_storage_dir() -> Path:
+              """انتخاب هوشمند پارتیشن با بیشترین فضای آزاد بین /home/runner و /mnt"""
+              global DATA_STORAGE_DIR
+              home_base = Path("/home/runner")
+              mnt_base = Path("/mnt")
+              _, _, free_home = get_disk_stats(home_base)
+
+              chosen = home_base / "storage_space"
+              try:
+                  if mnt_base.exists():
+                      same_dev = os.stat(home_base).st_dev == os.stat(mnt_base).st_dev
+                      _, _, free_mnt = get_disk_stats(mnt_base)
+                      if (not same_dev) and (free_mnt > free_home + 2.0):
+                          chosen = mnt_base / "storage_space"
+                          sys_log("STORAGE", f"Selected /mnt partition ({free_mnt:.2f} GB free vs {free_home:.2f} GB on /home/runner).")
+                      else:
+                          sys_log("STORAGE", f"Selected /home/runner partition ({free_home:.2f} GB free).")
+              except Exception:
+                  pass
+
+              chosen.mkdir(parents=True, exist_ok=True)
+              execute_sh(["chown", "-R", "1000:1000", str(chosen)], sudo=True, check=False)
+              DATA_STORAGE_DIR = chosen
+              return chosen
+
+          def setup_swap_and_oom_guard() -> None:
+              """محافظت از رم و ساخت Swap اضطراری در صورت آزاد بودن دیسک"""
+              global created_swap_file
+              set_oom_score_adj("self", -500)
+
+              mem = get_memory_info()
+              _, _, free_root = get_disk_stats(Path("/"))
+              if mem["swap_total_gb"] < 0.5 and free_root > 30.0:
+                  swap_gb = 3 if free_root > 50.0 else 2
+                  sys_log("MEMORY", f"Provisioning {swap_gb} GB emergency Swap for browser/OOM stability...")
+                  res_alloc = execute_sh(["fallocate", "-l", f"{swap_gb}G", str(SWAP_FILE_PATH)], sudo=True, check=False)
+                  if res_alloc.returncode != 0:
+                      execute_sh(["dd", "if=/dev/zero", f"of={SWAP_FILE_PATH}", "bs=1M", f"count={swap_gb * 1024}"], sudo=True, check=False)
+                  if SWAP_FILE_PATH.exists():
+                      execute_sh(["chmod", "600", str(SWAP_FILE_PATH)], sudo=True, check=False)
+                      if execute_sh(["mkswap", str(SWAP_FILE_PATH)], sudo=True, check=False).returncode == 0:
+                          if execute_sh(["swapon", str(SWAP_FILE_PATH)], sudo=True, check=False).returncode == 0:
+                              created_swap_file = True
+                              sys_log("MEMORY", f"{swap_gb} GB emergency Swap activated.")
+                              return
+                      SWAP_FILE_PATH.unlink(missing_ok=True)
 
           def tune_system_and_network() -> None:
               sys_log("KERNEL", "Tuning Network & Virtual Memory Stack for Max Stability...")
@@ -131,8 +246,8 @@ jobs:
                   for line in output.strip().splitlines():
                       print(f"  [CONTAINER-LOG] {line}", flush=True)
 
-          def wait_for_internal_service(port: int, max_sec: int = 90) -> bool:
-              sys_log("PROBE", f"Waiting for Selkies desktop & web server on port {port}...")
+          def wait_for_internal_service(port: int, max_sec: int = 100) -> bool:
+              sys_log("PROBE", f"Waiting for Selkies desktop & web server on 127.0.0.1:{port}...")
               start = time.time()
               while time.time() - start < max_sec:
                   if stop_signal.is_set():
@@ -143,7 +258,7 @@ jobs:
                           f"http://127.0.0.1:{port}/api/health",
                           headers={"User-Agent": "ProbeClient/2.0"}
                       )
-                      with urllib.request.urlopen(req_health, timeout=2.0) as resp:
+                      with urllib.request.urlopen(req_health, timeout=2.5) as resp:
                           if resp.status == 200:
                               sys_log("PROBE", "Selkies /api/health confirmed ready (200 OK).")
                               return True
@@ -154,7 +269,7 @@ jobs:
                                   f"http://127.0.0.1:{port}/",
                                   headers={"User-Agent": "ProbeClient/2.0"}
                               )
-                              with urllib.request.urlopen(req_root, timeout=2.0) as resp_root:
+                              with urllib.request.urlopen(req_root, timeout=2.5) as resp_root:
                                   if resp_root.status in (200, 302):
                                       return True
                           except urllib.error.HTTPError as he_root:
@@ -168,8 +283,19 @@ jobs:
                   time.sleep(1.0)
               return False
 
+          def get_container_mem_limit_mb() -> int:
+              mem = get_memory_info()
+              total_mb = int(mem["mem_total_gb"] * 1024)
+              if total_mb <= 0:
+                  return 6144
+              # رزرو ۱۲٪ رم برای کرنل، داکر، کلودفلر و مدیریت اکشنز جهت جلوگیری از OOM کرش
+              return max(2048, int(total_mb * 0.88))
+
           def spawn_container(password: str) -> None:
-              sys_log("CORE", "Starting ubuntu-xfce 2.0 container...")
+              mem_limit_mb = get_container_mem_limit_mb()
+              mem_res_mb = int(mem_limit_mb * 0.85)
+              sys_log("CORE", f"Starting ubuntu-xfce 2.0 in isolated Docker Bridge (127.0.0.1:{INTERNAL_WEB_PORT}, RAM cap {mem_limit_mb} MB)...")
+
               DATA_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
               execute_sh(["chown", "-R", "1000:1000", str(DATA_STORAGE_DIR)], sudo=True, check=False)
               execute_sh(["docker", "rm", "-f", CONTAINER_NAME], sudo=True, check=False)
@@ -178,7 +304,10 @@ jobs:
                   cmd = [
                       "docker", "run", "-d",
                       "--name", CONTAINER_NAME,
-                      "--network", "host",
+                      "-p", f"127.0.0.1:{INTERNAL_WEB_PORT}:3000",
+                      "--memory", f"{mem_limit_mb}m",
+                      "--memory-reservation", f"{mem_res_mb}m",
+                      "--pids-limit", "4096",
                       "--security-opt", "seccomp=unconfined",
                   ]
                   if use_apparmor_unconfined:
@@ -327,21 +456,21 @@ jobs:
                   sys_log("WARN", f"Speedtest installation failed: {res_st.stderr.strip()}")
 
           def verify_post_boot_tools() -> None:
-              """تست سلامت ابزارهای داخلی پس از آماده‌سازی"""
               check_cmd = (
+                  "mkdir -p /config/Downloads && chown 1000:1000 /config/Downloads && "
                   "grep -q 'exec sudo -i' /config/.bashrc && "
                   "/usr/local/bin/speedtest --version >/dev/null 2>&1 && "
-                  "su -s /bin/bash abc -c 'touch /config/.write_test && rm -f /config/.write_test'"
+                  "su -s /bin/bash abc -c 'touch /config/Downloads/.write_test && rm -f /config/Downloads/.write_test'"
               )
               res = execute_sh(["docker", "exec", CONTAINER_NAME, "bash", "-c", check_cmd], sudo=True, check=False)
               if res.returncode == 0:
-                  sys_log("VERIFY", "Post-boot checks passed (Root Terminal Hook, Speedtest, /config RW).")
+                  sys_log("VERIFY", "Post-boot checks passed (Root Hook, Speedtest, /config/Downloads RW).")
               else:
                   sys_log("WARN", f"Post-boot check partial warning: {res.stderr.strip()}")
 
-          def verify_public_tunnel(url: str, max_sec: int = 35) -> bool:
+          def verify_public_tunnel(url: str, max_sec: int = 35, timeout_each: float = 5.0) -> bool:
               start = time.time()
-              while time.time() - start < max_sec:
+              while True:
                   if stop_signal.is_set():
                       return False
                   if cloudflared_proc and cloudflared_proc.poll() is not None:
@@ -351,7 +480,7 @@ jobs:
                           f"{url}/api/health",
                           headers={"User-Agent": "TunnelHealthCheck/2.0"}
                       )
-                      with urllib.request.urlopen(req, timeout=5.0) as resp:
+                      with urllib.request.urlopen(req, timeout=timeout_each) as resp:
                           if resp.status == 200:
                               return True
                   except urllib.error.HTTPError as he:
@@ -359,6 +488,8 @@ jobs:
                           return True
                   except Exception:
                       pass
+                  if time.time() - start >= max_sec:
+                      break
                   time.sleep(1.5)
               return False
 
@@ -385,7 +516,7 @@ jobs:
                       raise RuntimeError("Stopped by termination signal.")
 
                   _terminate_cloudflared()
-                  sys_log("TUNNEL", f"Connecting Cloudflare HTTP/2 tunnel (Attempt {attempt}/3) to http://127.0.0.1:{INTERNAL_WEB_PORT}...")
+                  sys_log("TUNNEL", f"Connecting Cloudflare HTTP/2 tunnel (Attempt {attempt}/3) to 127.0.0.1:{INTERNAL_WEB_PORT}...")
 
                   cmd = [
                       "cloudflared", "tunnel",
@@ -397,6 +528,7 @@ jobs:
                   cloudflared_proc = subprocess.Popen(
                       cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
                   )
+                  set_oom_score_adj(cloudflared_proc.pid, -300)
 
                   url_found = None
                   registered = False
@@ -430,7 +562,7 @@ jobs:
                   if url_found and registered:
                       sys_log("TUNNEL-VERIFY", f"Verifying public routing through {url_found}/api/health ...")
                       if verify_public_tunnel(url_found, max_sec=35):
-                          sys_log("READY", "End-to-end tunnel verified & reaching desktop container.")
+                          sys_log("READY", "End-to-end tunnel verified & reaching isolated container.")
 
                           def monitor_tunnel_logs(proc_ref):
                               try:
@@ -466,10 +598,10 @@ jobs:
                   return
 
               try:
-                  free_gb = get_free_gb(DATA_STORAGE_DIR)
+                  _, _, free_gb = get_disk_stats(DATA_STORAGE_DIR)
                   if free_gb < 2.5:
                       last_guardian_clean = now
-                      sys_log("GUARDIAN", f"Low storage space detected ({free_gb:.2f} GB). Cleaning caches...")
+                      sys_log("GUARDIAN", f"Low storage space detected ({free_gb:.2f} GB). Evicting temporary caches...")
                       clean_container_cmd = (
                           "apt-get clean >/dev/null 2>&1 || true; "
                           "rm -rf /tmp/* /var/tmp/* "
@@ -479,7 +611,7 @@ jobs:
                       )
                       execute_sh(["docker", "exec", CONTAINER_NAME, "sh", "-c", clean_container_cmd], sudo=True, check=False)
                       execute_sh(["apt-get", "clean"], sudo=True, check=False)
-                      new_free_gb = get_free_gb(DATA_STORAGE_DIR)
+                      _, _, new_free_gb = get_disk_stats(DATA_STORAGE_DIR)
                       sys_log("GUARDIAN", f"Cleanup finished. Available space: {new_free_gb:.2f} GB.")
               except Exception:
                   pass
@@ -495,7 +627,6 @@ jobs:
               docker_stream_proc = None
 
           def start_live_docker_stream() -> None:
-              """نمایش کامل لاگ‌های کانتینر از لحظه صفر بوت (--tail=all)"""
               global docker_stream_proc
               stop_live_docker_stream()
               cmd = ["sudo", "docker", "logs", "-f", "--tail=all", CONTAINER_NAME]
@@ -518,19 +649,35 @@ jobs:
               threading.Thread(target=_pipe_logs, args=(docker_stream_proc,), daemon=True).start()
 
           def render_dashboard(link: str, cred: str, remaining_time: int) -> None:
-              free_gb = get_free_gb(DATA_STORAGE_DIR)
-              sep = "=" * 72
+              cores, cpu_model, load_1m = get_cpu_info()
+              mem = get_memory_info()
+              mem_cap_gb = get_container_mem_limit_mb() / 1024.0
+              disk_total, disk_used, disk_free = get_disk_stats(DATA_STORAGE_DIR)
+              public_ip = get_public_ip()
+
+              sep = "=" * 76
+              sub = "-" * 76
               print(f"\n{sep}", flush=True)
-              print("   SYSTEM RUNNING: ubuntu-xfce 2.0 (Optimized & Verified Release)", flush=True)
+              print("   SYSTEM RUNNING : ubuntu-xfce 2.0 (Final Resilient & Isolated Release)", flush=True)
               print(f"{sep}", flush=True)
-              print(f"   * Status       : Active, XFCE Verified & End-to-End Tunnel Ready", flush=True)
-              print(f"   * Web Interface: {link}", flush=True)
-              print(f"   * Web Login    : Username: root  |  Password: {cred}", flush=True)
-              print(f"   * Shell Access : DIRECT ROOT (Opens as root# in desktop terminal)", flush=True)
-              print(f"   * Built-in Tool: Type 'speedtest' in terminal (Auto-licensed)", flush=True)
-              print(f"   * Networking   : Host Direct + HTTP/2 Cloudflare Tunnel", flush=True)
-              print(f"   * Storage Dir  : /config ({free_gb:.1f} GB Free SSD Available)", flush=True)
-              print(f"   * Session TTL  : {remaining_time // 60} Minutes", flush=True)
+              print(f"   [ACCESS & TUNNEL]", flush=True)
+              print(f"   * Web Interface  : {link}", flush=True)
+              print(f"   * Web Login      : Username: root  |  Password: {cred}", flush=True)
+              print(f"   * Tunnel Bridge  : Isolated Docker Bridge -> 127.0.0.1:{INTERNAL_WEB_PORT} -> cloudflared (HTTP/2)", flush=True)
+              print(f"   * Server PublicIP: {public_ip}", flush=True)
+              print(f"{sub}", flush=True)
+              print(f"   [SERVER HARDWARE & ISOLATED RESOURCES]", flush=True)
+              print(f"   * CPU            : {cores} vCPU | {cpu_model} (Load 1m: {load_1m:.2f})", flush=True)
+              print(f"   * RAM (Host)     : {mem['mem_avail_gb']:.2f} GB Free / {mem['mem_total_gb']:.2f} GB Total (Swap: {mem['swap_total_gb']:.2f} GB)", flush=True)
+              print(f"   * RAM (Docker)   : {mem_cap_gb:.2f} GB Protected Cap (Host OOM Reserve Active)", flush=True)
+              print(f"   * Storage Total  : {disk_free:.2f} GB Free / {disk_total:.2f} GB Total (Used: {disk_used:.2f} GB)", flush=True)
+              print(f"   * Download Path  : /config/Downloads -> {DATA_STORAGE_DIR} ({disk_free:.1f} GB Free)", flush=True)
+              print(f"{sub}", flush=True)
+              print(f"   [BUILT-IN TOOLS & SESSION]", flush=True)
+              print(f"   * Shell Access   : DIRECT ROOT (Opens as root# in desktop terminal)", flush=True)
+              print(f"   * Speedtest CLI  : Type 'speedtest' in terminal (Auto-licensed)", flush=True)
+              print(f"   * Protection     : OOM Guard + Swap + In-Container Disk Guardian", flush=True)
+              print(f"   * Session TTL    : {remaining_time // 60} Minutes", flush=True)
               print(f"{sep}\n", flush=True)
               sys_log("STREAM", "Attaching full OS & tunnel logs to console...")
 
@@ -539,6 +686,8 @@ jobs:
               signal.signal(signal.SIGTERM, handle_exit)
 
               clean_host_disks_fast()
+              select_best_storage_dir()
+              setup_swap_and_oom_guard()
               tune_system_and_network()
               prepare_cloudflared()
 
@@ -548,8 +697,8 @@ jobs:
               user_password = create_random_pass(20)
               spawn_container(user_password)
 
-              if not wait_for_internal_service(INTERNAL_WEB_PORT, max_sec=90):
-                  sys_log("FATAL", "Internal Selkies web server failed to start within 90s.")
+              if not wait_for_internal_service(INTERNAL_WEB_PORT, max_sec=100):
+                  sys_log("FATAL", "Internal Selkies web server failed to start within 100s.")
                   dump_container_logs(tail=60)
                   return 1
 
@@ -564,57 +713,77 @@ jobs:
 
               last_public_probe = time.monotonic()
               consecutive_probe_failures = 0
+              consecutive_container_failures = 0
 
               while not stop_signal.is_set():
-                  now = time.monotonic()
-                  elapsed = now - start_time
-                  remaining = SESSION_TIMEOUT - elapsed
+                  try:
+                      now = time.monotonic()
+                      elapsed = now - start_time
+                      remaining = SESSION_TIMEOUT - elapsed
 
-                  if remaining <= 0:
-                      sys_log("TIMER", "Session reached 3-hour limit successfully. Shutting down...")
-                      break
+                      if remaining <= 0:
+                          sys_log("TIMER", "Session reached 3-hour limit successfully. Shutting down...")
+                          break
 
-                  disk_overflow_guardian()
+                      disk_overflow_guardian()
 
-                  inspect_res = execute_sh(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER_NAME], sudo=True, check=False)
-                  if inspect_res.returncode != 0 or inspect_res.stdout.strip().lower() != "true":
-                      sys_log("RECOVER", "Webtop container dropped; rebuilding...")
-                      stop_live_docker_stream()
-                      spawn_container(user_password)
-                      if wait_for_internal_service(INTERNAL_WEB_PORT, max_sec=90):
-                          ensure_desktop_session_healthy()
-                          configure_os_environment()
-                          start_live_docker_stream()
-                      else:
-                          dump_container_logs(tail=40)
-
-                  tunnel_dead = (cloudflared_proc is None or cloudflared_proc.poll() is not None)
-                  if not tunnel_dead and (now - last_public_probe >= 30.0):
-                      last_public_probe = now
-                      if verify_public_tunnel(active_tunnel, max_sec=6):
-                          consecutive_probe_failures = 0
-                      else:
-                          consecutive_probe_failures += 1
-                          sys_log("WARN", f"Public tunnel health probe failed ({consecutive_probe_failures}/3).")
-                          if consecutive_probe_failures >= 3:
-                              tunnel_dead = True
-
-                  if tunnel_dead:
-                      sys_log("RECOVER", "Cloudflared link disconnected or stalled. Restoring bridge...")
-                      consecutive_probe_failures = 0
+                      # پایش سلامت کانتینر با آستانه تحمل خطای موقت هنگام فشار CPU
                       try:
-                          active_tunnel = launch_cloudflared_and_wait_ready()
-                          last_public_probe = time.monotonic()
-                          render_dashboard(active_tunnel, user_password, int(remaining))
-                      except Exception as err:
-                          sys_log("WARN", f"Reconnection attempt failed: {err}")
+                          inspect_res = execute_sh(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER_NAME], sudo=True, check=False)
+                          is_running = (inspect_res.returncode == 0 and inspect_res.stdout.strip().lower() == "true")
+                      except Exception:
+                          is_running = False
+
+                      if is_running:
+                          consecutive_container_failures = 0
+                      else:
+                          consecutive_container_failures += 1
+                          if consecutive_container_failures >= 2:
+                              sys_log("RECOVER", "Webtop container dropped; rebuilding in isolated bridge...")
+                              consecutive_container_failures = 0
+                              stop_live_docker_stream()
+                              spawn_container(user_password)
+                              if wait_for_internal_service(INTERNAL_WEB_PORT, max_sec=100):
+                                  ensure_desktop_session_healthy()
+                                  configure_os_environment()
+                                  start_live_docker_stream()
+                              else:
+                                  dump_container_logs(tail=40)
+
+                      # پایش وضعیت پروسه و تست زنده تونل هر ۴۵ ثانیه (تحمل ۴ خطای متوالی در زمان شلوغی اکشنز)
+                      tunnel_dead = (cloudflared_proc is None or cloudflared_proc.poll() is not None)
+                      if not tunnel_dead and (now - last_public_probe >= 45.0):
+                          last_public_probe = now
+                          if verify_public_tunnel(active_tunnel, max_sec=8, timeout_each=8.0):
+                              consecutive_probe_failures = 0
+                          else:
+                              consecutive_probe_failures += 1
+                              sys_log("WARN", f"Public tunnel health probe missed ({consecutive_probe_failures}/4).")
+                              if consecutive_probe_failures >= 4:
+                                  tunnel_dead = True
+
+                      if tunnel_dead:
+                          sys_log("RECOVER", "Cloudflared link disconnected or stalled. Restoring bridge...")
+                          consecutive_probe_failures = 0
+                          try:
+                              active_tunnel = launch_cloudflared_and_wait_ready()
+                              last_public_probe = time.monotonic()
+                              render_dashboard(active_tunnel, user_password, int(remaining))
+                          except Exception as err:
+                              sys_log("WARN", f"Reconnection attempt failed (will retry): {err}")
+                              time.sleep(5.0)
+                  except Exception as loop_err:
+                      sys_log("WARN", f"Recovered from transient runtime error: {loop_err}")
 
                   stop_signal.wait(timeout=10.0)
 
-              sys_log("CLEANUP", "Terminating active containers and tunnels...")
+              sys_log("CLEANUP", "Terminating active containers, tunnels, and temporary swap...")
               stop_live_docker_stream()
               _terminate_cloudflared()
               execute_sh(["docker", "rm", "-f", CONTAINER_NAME], sudo=True, check=False)
+              if created_swap_file and SWAP_FILE_PATH.exists():
+                  execute_sh(["swapoff", str(SWAP_FILE_PATH)], sudo=True, check=False)
+                  SWAP_FILE_PATH.unlink(missing_ok=True)
               sys_log("DONE", "Session closed cleanly.")
               return 0
 
