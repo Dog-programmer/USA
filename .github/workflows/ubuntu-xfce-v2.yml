@@ -1,4 +1,4 @@
-name: "ubuntu-xfce 1.0"
+name: "ubuntu-xfce 2.0"
 
 on:
   workflow_dispatch:
@@ -20,9 +20,9 @@ jobs:
           #!/usr/bin/env python3
           # -*- coding: utf-8 -*-
           """
-          Project: ubuntu-xfce 1.0 (Patched & Verified Release)
-          Features: Host-Direct Stack, Verified Selkies Health, HTTP/2 Cloudflare Verification,
-                    Auto-License Speedtest Wrapper, In-Container Disk Guard
+          Project: ubuntu-xfce 2.0 (Optimized & Verified Release)
+          Features: Host-Direct Stack, AppArmor/Seccomp Unconfined, Active XFCE Session Self-Heal,
+                    Full Boot Logs, HTTP/2 Verified Cloudflare Tunnel, Auto-License Speedtest
           """
           import os
           import re
@@ -122,7 +122,7 @@ jobs:
               pool = string.ascii_letters + string.digits
               return "".join(secrets.choice(pool) for _ in range(size))
 
-          def dump_container_logs(tail: int = 40) -> None:
+          def dump_container_logs(tail: int = 60) -> None:
               res = execute_sh(["docker", "logs", f"--tail={tail}", CONTAINER_NAME], sudo=True, check=False)
               output = (res.stdout or "") + (res.stderr or "")
               if output.strip():
@@ -137,23 +137,21 @@ jobs:
                   if stop_signal.is_set():
                       return False
 
-                  # 1. Check Selkies dedicated health endpoint (returns 200 when ready)
                   try:
                       req_health = urllib.request.Request(
                           f"http://127.0.0.1:{port}/api/health",
-                          headers={"User-Agent": "ProbeClient/1.0"}
+                          headers={"User-Agent": "ProbeClient/2.0"}
                       )
                       with urllib.request.urlopen(req_health, timeout=2.0) as resp:
                           if resp.status == 200:
                               sys_log("PROBE", "Selkies /api/health confirmed ready (200 OK).")
                               return True
                   except urllib.error.HTTPError as he:
-                      # Fallback for older tags without /api/health
                       if he.code == 404:
                           try:
                               req_root = urllib.request.Request(
                                   f"http://127.0.0.1:{port}/",
-                                  headers={"User-Agent": "ProbeClient/1.0"}
+                                  headers={"User-Agent": "ProbeClient/2.0"}
                               )
                               with urllib.request.urlopen(req_root, timeout=2.0) as resp_root:
                                   if resp_root.status in (200, 302):
@@ -170,36 +168,132 @@ jobs:
               return False
 
           def spawn_container(password: str) -> None:
-              sys_log("CORE", "Starting ubuntu-xfce 1.0 container...")
+              sys_log("CORE", "Starting ubuntu-xfce 2.0 container...")
               DATA_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
               execute_sh(["chown", "-R", "1000:1000", str(DATA_STORAGE_DIR)], sudo=True, check=False)
-
               execute_sh(["docker", "rm", "-f", CONTAINER_NAME], sudo=True, check=False)
 
-              docker_exec = [
-                  "docker", "run", "-d",
-                  "--name", CONTAINER_NAME,
-                  "--network", "host",
-                  "--security-opt", "seccomp=unconfined",
-                  "--shm-size=2gb",
-                  "--ulimit", "nofile=65536:65536",
-                  "-e", "PUID=1000",
-                  "-e", "PGID=1000",
-                  "-e", "TZ=Etc/UTC",
-                  "-e", "TITLE=ubuntu-xfce 1.0",
-                  "-e", "CUSTOM_USER=root",
-                  "-e", f"PASSWORD={password}",
-                  "-v", f"{DATA_STORAGE_DIR}:/config",
-                  "--restart", "unless-stopped",
-                  IMAGE_TAG
-              ]
-              execute_sh(docker_exec, sudo=True)
+              def build_cmd(use_apparmor_unconfined: bool) -> list[str]:
+                  cmd = [
+                      "docker", "run", "-d",
+                      "--name", CONTAINER_NAME,
+                      "--network", "host",
+                      "--security-opt", "seccomp=unconfined",
+                  ]
+                  if use_apparmor_unconfined:
+                      cmd.extend(["--security-opt", "apparmor=unconfined"])
+                  cmd.extend([
+                      "--shm-size=2gb",
+                      "--ulimit", "nofile=65536:65536",
+                      "-e", "PUID=1000",
+                      "-e", "PGID=1000",
+                      "-e", "TZ=Etc/UTC",
+                      "-e", "TITLE=ubuntu-xfce 2.0",
+                      "-e", "CUSTOM_USER=root",
+                      "-e", f"PASSWORD={password}",
+                      "-e", "PIXELFLUX_WAYLAND=false",
+                      "-e", "SELKIES_APP_LOGS=true",
+                      "-e", "SELKIES_VIDEO_ON_START=true",
+                      "-e", "SELKIES_AUDIO_ON_START=true",
+                      "-e", "SELKIES_COMMAND_ENABLED=true",
+                      "-v", f"{DATA_STORAGE_DIR}:/config",
+                      "--restart", "unless-stopped",
+                      IMAGE_TAG
+                  ])
+                  return cmd
+
+              res = execute_sh(build_cmd(True), sudo=True, check=False)
+              if res.returncode != 0:
+                  if "apparmor" in (res.stderr or "").lower():
+                      sys_log("WARN", "AppArmor unconfined flag unsupported on host; retrying without it...")
+                      execute_sh(["docker", "rm", "-f", CONTAINER_NAME], sudo=True, check=False)
+                      execute_sh(build_cmd(False), sudo=True, check=True)
+                  else:
+                      raise subprocess.CalledProcessError(res.returncode, res.args, res.stdout, res.stderr)
+
+          def ensure_desktop_session_healthy() -> None:
+              """تضمین بالا آمدن کامل تمام اجزای XFCE (پنل، آیکون/تنظیمات، مدیر پنجره و دسکتاپ)"""
+              sys_log("DESKTOP-CHECK", "Verifying XFCE session, panel, theme daemon, and window manager...")
+              desktop_script = r"""
+export DISPLAY=:1
+has_all() {
+  pgrep -u abc -x xfwm4 >/dev/null 2>&1 && \
+  pgrep -u abc -x xfce4-panel >/dev/null 2>&1 && \
+  pgrep -u abc -x xfsettingsd >/dev/null 2>&1 && \
+  pgrep -u abc -x xfdesktop >/dev/null 2>&1
+}
+
+for i in $(seq 1 12); do
+  if has_all; then
+    break
+  fi
+  sleep 2
+done
+
+if ! has_all; then
+  if [ -d /defaults/xfce ] && [ ! -d /config/.config/xfce4 ]; then
+    mkdir -p /config/.config/xfce4
+    cp -rn /defaults/xfce/* /config/.config/xfce4/ 2>/dev/null || true
+    chown -R 1000:1000 /config/.config
+  fi
+
+  SES_PID=$(pgrep -u abc -n -f "xfce4-session|xfdesktop|dbus-daemon" || true)
+  DBUS_VAL=""
+  XDG_VAL="/config/.XDG"
+  if [ -n "$SES_PID" ] && [ -r "/proc/$SES_PID/environ" ]; then
+    DBUS_VAL=$(tr '\0' '\n' < "/proc/$SES_PID/environ" | grep '^DBUS_SESSION_BUS_ADDRESS=' | head -n1 | cut -d= -f2- || true)
+    FOUND_XDG=$(tr '\0' '\n' < "/proc/$SES_PID/environ" | grep '^XDG_RUNTIME_DIR=' | head -n1 | cut -d= -f2- || true)
+    [ -n "$FOUND_XDG" ] && XDG_VAL="$FOUND_XDG"
+  fi
+
+  if [ -z "$DBUS_VAL" ]; then
+    mkdir -p "$XDG_VAL"
+    chown -R 1000:1000 "$XDG_VAL"
+    if [ -S "$XDG_VAL/bus" ]; then
+      DBUS_VAL="unix:path=$XDG_VAL/bus"
+    else
+      su -s /bin/bash abc -c "dbus-daemon --session --fork --address=unix:path=$XDG_VAL/bus" >/dev/null 2>&1 || true
+      [ -S "$XDG_VAL/bus" ] && DBUS_VAL="unix:path=$XDG_VAL/bus"
+    fi
+  fi
+
+  run_as_abc() {
+    su -s /bin/bash abc -c "export DISPLAY=:1 HOME=/config XDG_CONFIG_HOME=/config/.config XDG_CACHE_HOME=/config/.cache XDG_DATA_HOME=/config/.local/share XDG_RUNTIME_DIR='$XDG_VAL' DBUS_SESSION_BUS_ADDRESS='$DBUS_VAL'; nohup $1 >/tmp/xfce_heal.log 2>&1 &"
+  }
+
+  pgrep -u abc -x xfsettingsd >/dev/null 2>&1 || run_as_abc "xfsettingsd --daemon --replace"
+  sleep 1
+  pgrep -u abc -x xfwm4 >/dev/null 2>&1 || run_as_abc "xfwm4 --daemon"
+  sleep 1
+  pgrep -u abc -x xfce4-panel >/dev/null 2>&1 || run_as_abc "xfce4-panel"
+  sleep 1
+  pgrep -u abc -x xfdesktop >/dev/null 2>&1 || run_as_abc "xfdesktop"
+  sleep 3
+fi
+
+STATUS_LINE=""
+for p in xfwm4 xfce4-panel xfsettingsd xfdesktop; do
+  if pgrep -u abc -x "$p" >/dev/null 2>&1; then
+    STATUS_LINE="$STATUS_LINE $p=OK"
+  else
+    STATUS_LINE="$STATUS_LINE $p=MISSING"
+  fi
+done
+echo "PROCESSES:$STATUS_LINE"
+"""
+              cmd = ["sudo", "docker", "exec", "-i", CONTAINER_NAME, "bash", "-s"] if os.geteuid() != 0 else ["docker", "exec", "-i", CONTAINER_NAME, "bash", "-s"]
+              res = subprocess.run(cmd, input=desktop_script, text=True, capture_output=True, check=False)
+              out = (res.stdout or "").strip()
+              if out:
+                  sys_log("DESKTOP-CHECK", out)
+              if "MISSING" in out:
+                  sys_log("WARN", "One or more XFCE components reported MISSING; printing container logs for inspection.")
+                  dump_container_logs(tail=40)
 
           def configure_os_environment() -> None:
-              """تنظیم مستقیم شل روت و نصب مطمئن اسپیدتست با پذیرش خودکار لایسنس"""
+              """تنظیم شل روت پس از تکمیل بوت اولیه و نصب Ookla Speedtest با لایسنس خودکار"""
               sys_log("PROVISION", "Configuring Auto-Root Terminal & Ookla Speedtest...")
 
-              # ۱. صبر برای آماده‌شدن /config/.bashrc و تنظیم دسترسی کاربر abc (1000:1000)
               inject_bashrc = (
                   "for i in $(seq 1 10); do [ -f /config/.bashrc ] && break; sleep 1; done; "
                   "touch /config/.bashrc; "
@@ -212,7 +306,6 @@ jobs:
               if res_bash.returncode != 0:
                   sys_log("WARN", f"Terminal root hook setup warning: {res_bash.stderr.strip()}")
 
-              # ۲. نصب باینری رسمی Ookla Speedtest مطابق معماری سیستم + ساخت wrapper بدون نیاز به تایید دستی لایسنس
               install_speedtest = (
                   "set -e; "
                   "ARCH=$(uname -m); "
@@ -231,8 +324,20 @@ jobs:
               else:
                   sys_log("WARN", f"Speedtest installation failed: {res_st.stderr.strip()}")
 
+          def verify_post_boot_tools() -> None:
+              """تست سلامت ابزارهای داخلی پس از آماده‌سازی"""
+              check_cmd = (
+                  "grep -q 'exec sudo -i' /config/.bashrc && "
+                  "/usr/local/bin/speedtest --version >/dev/null 2>&1 && "
+                  "su -s /bin/bash abc -c 'touch /config/.write_test && rm -f /config/.write_test'"
+              )
+              res = execute_sh(["docker", "exec", CONTAINER_NAME, "bash", "-c", check_cmd], sudo=True, check=False)
+              if res.returncode == 0:
+                  sys_log("VERIFY", "Post-boot checks passed (Root Terminal Hook, Speedtest, /config RW).")
+              else:
+                  sys_log("WARN", f"Post-boot check partial warning: {res.stderr.strip()}")
+
           def verify_public_tunnel(url: str, max_sec: int = 35) -> bool:
-              """تست واقعی دسترسی به کانتینر از طریق لینک عمومی کلودفلر"""
               start = time.time()
               while time.time() - start < max_sec:
                   if stop_signal.is_set():
@@ -242,7 +347,7 @@ jobs:
                   try:
                       req = urllib.request.Request(
                           f"{url}/api/health",
-                          headers={"User-Agent": "TunnelHealthCheck/1.0"}
+                          headers={"User-Agent": "TunnelHealthCheck/2.0"}
                       )
                       with urllib.request.urlopen(req, timeout=5.0) as resp:
                           if resp.status == 200:
@@ -280,7 +385,6 @@ jobs:
                   _terminate_cloudflared()
                   sys_log("TUNNEL", f"Connecting Cloudflare HTTP/2 tunnel (Attempt {attempt}/3) to http://127.0.0.1:{INTERNAL_WEB_PORT}...")
 
-                  # استفاده از --protocol http2 برای جلوگیری از بلاک/دراپ شدن UDP 7844 (QUIC)
                   cmd = [
                       "cloudflared", "tunnel",
                       "--url", f"http://127.0.0.1:{INTERNAL_WEB_PORT}",
@@ -343,9 +447,7 @@ jobs:
                       else:
                           last_error = f"Tunnel registered for {url_found}, but public health probe failed/timed out."
                   else:
-                      last_error = (
-                          f"Tunnel registration incomplete (url_found={bool(url_found)}, registered={registered})."
-                      )
+                      last_error = f"Tunnel registration incomplete (url_found={bool(url_found)}, registered={registered})."
 
                   sys_log("WARN", last_error)
                   for log_item in recent_logs:
@@ -356,7 +458,6 @@ jobs:
               raise RuntimeError(f"Failed to establish verified Cloudflare tunnel after 3 attempts: {last_error}")
 
           def disk_overflow_guardian() -> None:
-              """محافظ واقعی فضای ذخیره در مسیر کانتینر (/config) و دیسک سیستم با کول‌داون ۶۰ ثانیه‌ای"""
               global last_guardian_clean
               now = time.monotonic()
               if now - last_guardian_clean < 60.0:
@@ -367,7 +468,6 @@ jobs:
                   if free_gb < 2.5:
                       last_guardian_clean = now
                       sys_log("GUARDIAN", f"Low storage space detected ({free_gb:.2f} GB). Cleaning caches...")
-                      # پاکسازی ایمن کش داخل کانتینر و کش apt هاست
                       clean_container_cmd = (
                           "apt-get clean >/dev/null 2>&1 || true; "
                           "rm -rf /tmp/* /var/tmp/* "
@@ -393,9 +493,10 @@ jobs:
               docker_stream_proc = None
 
           def start_live_docker_stream() -> None:
+              """نمایش کامل لاگ‌های کانتینر از لحظه صفر بوت (--tail=all)"""
               global docker_stream_proc
               stop_live_docker_stream()
-              cmd = ["sudo", "docker", "logs", "-f", "--tail=10", CONTAINER_NAME]
+              cmd = ["sudo", "docker", "logs", "-f", "--tail=all", CONTAINER_NAME]
               docker_stream_proc = subprocess.Popen(
                   cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
               )
@@ -418,9 +519,9 @@ jobs:
               free_gb = get_free_gb(DATA_STORAGE_DIR)
               sep = "=" * 72
               print(f"\n{sep}", flush=True)
-              print("   SYSTEM RUNNING: ubuntu-xfce 1.0 (Patched & Verified Release)", flush=True)
+              print("   SYSTEM RUNNING: ubuntu-xfce 2.0 (Optimized & Verified Release)", flush=True)
               print(f"{sep}", flush=True)
-              print(f"   * Status       : Active & End-to-End Verified", flush=True)
+              print(f"   * Status       : Active, XFCE Verified & End-to-End Tunnel Ready", flush=True)
               print(f"   * Web Interface: {link}", flush=True)
               print(f"   * Web Login    : Username: root  |  Password: {cred}", flush=True)
               print(f"   * Shell Access : DIRECT ROOT (Opens as root# in desktop terminal)", flush=True)
@@ -429,7 +530,7 @@ jobs:
               print(f"   * Storage Dir  : /config ({free_gb:.1f} GB Free SSD Available)", flush=True)
               print(f"   * Session TTL  : {remaining_time // 60} Minutes", flush=True)
               print(f"{sep}\n", flush=True)
-              sys_log("STREAM", "Attaching live OS & tunnel logs to console...")
+              sys_log("STREAM", "Attaching full OS & tunnel logs to console...")
 
           def main() -> int:
               signal.signal(signal.SIGINT, handle_exit)
@@ -447,10 +548,12 @@ jobs:
 
               if not wait_for_internal_service(INTERNAL_WEB_PORT, max_sec=90):
                   sys_log("FATAL", "Internal Selkies web server failed to start within 90s.")
-                  dump_container_logs(tail=50)
+                  dump_container_logs(tail=60)
                   return 1
 
+              ensure_desktop_session_healthy()
               configure_os_environment()
+              verify_post_boot_tools()
               active_tunnel = launch_cloudflared_and_wait_ready()
 
               start_time = time.monotonic()
@@ -469,22 +572,20 @@ jobs:
                       sys_log("TIMER", "Session reached 3-hour limit successfully. Shutting down...")
                       break
 
-                  # پایش فضای دیسک
                   disk_overflow_guardian()
 
-                  # بررسی سلامت کانتینر
                   inspect_res = execute_sh(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER_NAME], sudo=True, check=False)
                   if inspect_res.returncode != 0 or inspect_res.stdout.strip().lower() != "true":
                       sys_log("RECOVER", "Webtop container dropped; rebuilding...")
                       stop_live_docker_stream()
                       spawn_container(user_password)
                       if wait_for_internal_service(INTERNAL_WEB_PORT, max_sec=90):
+                          ensure_desktop_session_healthy()
                           configure_os_environment()
                           start_live_docker_stream()
                       else:
-                          dump_container_logs(tail=30)
+                          dump_container_logs(tail=40)
 
-                  # بررسی وضعیت پروسه و دسترسی واقعی تونل (هر ۳۰ ثانیه یک تست زنده)
                   tunnel_dead = (cloudflared_proc is None or cloudflared_proc.poll() is not None)
                   if not tunnel_dead and (now - last_public_probe >= 30.0):
                       last_public_probe = now
