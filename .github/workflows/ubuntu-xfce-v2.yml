@@ -21,8 +21,8 @@ jobs:
           # -*- coding: utf-8 -*-
           """
           Project: ubuntu-xfce 2.0 (Final Resilient & Isolated Release)
-          Features: Isolated Docker Bridge (127.0.0.1:3000), Auto-Partition Max Disk,
-                    OOM/Swap Protection, Crash-Proof Main Loop, Server Telemetry Dashboard,
+          Features: Multi-Registry Fallback (lscr.io -> ghcr.io -> docker.io), Isolated Docker Bridge,
+                    Auto-Partition Max Disk, OOM/Swap Protection, Crash-Proof Loop, Telemetry Dashboard,
                     Active XFCE Self-Heal, HTTP/2 Verified Cloudflare Tunnel, Auto Speedtest
           """
           import os
@@ -44,7 +44,12 @@ jobs:
           SESSION_TIMEOUT = 10800  # 3 Hours exact (10,800 seconds)
           CONTAINER_NAME = "ubuntu_xfce_core"
           INTERNAL_WEB_PORT = 3000
-          IMAGE_TAG = "lscr.io/linuxserver/webtop:ubuntu-xfce"
+          IMAGE_CANDIDATES = [
+              "lscr.io/linuxserver/webtop:ubuntu-xfce",
+              "ghcr.io/linuxserver/webtop:ubuntu-xfce",
+              "docker.io/linuxserver/webtop:ubuntu-xfce",
+          ]
+          ACTIVE_IMAGE_TAG = IMAGE_CANDIDATES[0]
 
           DATA_STORAGE_DIR = Path("/home/runner/storage_space")
           SWAP_FILE_PATH = Path("/swapfile_runtime")
@@ -83,7 +88,7 @@ jobs:
                           k, v = line.split(":", 1)
                           num = v.strip().split()[0]
                           if num.isdigit():
-                              kv[k.strip()] = int(num)  # kB
+                              kv[k.strip()] = int(num)
                   kb_to_gb = 1024**2
                   info["mem_total_gb"] = kv.get("MemTotal", 0) / kb_to_gb
                   info["mem_avail_gb"] = kv.get("MemAvailable", kv.get("MemFree", 0)) / kb_to_gb
@@ -224,15 +229,48 @@ jobs:
               deb_target = Path("/tmp/cloudflared.deb")
               url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{arch_raw}.deb"
 
-              execute_sh(["curl", "-fsSL", "-o", str(deb_target), url], check=True)
-              res = execute_sh(["dpkg", "-i", str(deb_target)], sudo=True, check=False)
-              if res.returncode != 0:
-                  execute_sh(["apt-get", "update", "-qq"], sudo=True, check=False)
-                  execute_sh(["apt-get", "install", "-f", "-y", "-qq"], sudo=True, check=True)
-              deb_target.unlink(missing_ok=True)
+              last_err = None
+              for attempt in range(1, 4):
+                  try:
+                      execute_sh([
+                          "curl", "-fsSL",
+                          "--retry", "4",
+                          "--retry-delay", "2",
+                          "--retry-all-errors",
+                          "--connect-timeout", "15",
+                          "-o", str(deb_target), url
+                      ], check=True)
+                      res = execute_sh(["dpkg", "-i", str(deb_target)], sudo=True, check=False)
+                      if res.returncode != 0:
+                          execute_sh(["apt-get", "update", "-qq"], sudo=True, check=False)
+                          execute_sh(["apt-get", "install", "-f", "-y", "-qq"], sudo=True, check=True)
+                      deb_target.unlink(missing_ok=True)
+                      if shutil.which("cloudflared") is not None:
+                          return
+                  except Exception as err:
+                      last_err = err
+                      sys_log("WARN", f"cloudflared install attempt {attempt}/3 failed: {err}")
+                      time.sleep(3.0)
 
-              if shutil.which("cloudflared") is None:
-                  raise RuntimeError("cloudflared installation failed; binary not found in PATH.")
+              raise RuntimeError(f"cloudflared installation failed after 3 attempts: {last_err}")
+
+          def pull_container_image() -> str:
+              """دانلود مقاوم ایمیج با تلاش مجدد و سوییچ خودکار بین lscr.io و ghcr.io و docker.io"""
+              global ACTIVE_IMAGE_TAG
+              for image_ref in IMAGE_CANDIDATES:
+                  for attempt in range(1, 3):
+                      if stop_signal.is_set():
+                          raise RuntimeError("Stopped by termination signal.")
+                      sys_log("PULL", f"Retrieving {image_ref} (Attempt {attempt}/2)...")
+                      proc = subprocess.run(["sudo", "docker", "pull", image_ref], check=False)
+                      if proc.returncode == 0:
+                          ACTIVE_IMAGE_TAG = image_ref
+                          sys_log("PULL", f"Successfully pulled image: {ACTIVE_IMAGE_TAG}")
+                          return ACTIVE_IMAGE_TAG
+                      sys_log("WARN", f"Pull failed for {image_ref} (Attempt {attempt}/2). Retrying...")
+                      time.sleep(4.0)
+
+              raise RuntimeError("Failed to pull ubuntu-xfce image from all configured registries (lscr.io, ghcr.io, docker.io).")
 
           def create_random_pass(size: int = 20) -> str:
               pool = string.ascii_letters + string.digits
@@ -288,7 +326,6 @@ jobs:
               total_mb = int(mem["mem_total_gb"] * 1024)
               if total_mb <= 0:
                   return 6144
-              # رزرو ۱۲٪ رم برای کرنل، داکر، کلودفلر و مدیریت اکشنز جهت جلوگیری از OOM کرش
               return max(2048, int(total_mb * 0.88))
 
           def spawn_container(password: str) -> None:
@@ -328,7 +365,7 @@ jobs:
                       "-e", "SELKIES_COMMAND_ENABLED=true",
                       "-v", f"{DATA_STORAGE_DIR}:/config",
                       "--restart", "unless-stopped",
-                      IMAGE_TAG
+                      ACTIVE_IMAGE_TAG
                   ])
                   return cmd
 
@@ -441,7 +478,8 @@ jobs:
                   "set -e; "
                   "ARCH=$(uname -m); "
                   "case \"$ARCH\" in x86_64|amd64) ST_ARCH=x86_64;; aarch64|arm64) ST_ARCH=aarch64;; *) ST_ARCH=x86_64;; esac; "
-                  "curl -fsSL \"https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-${ST_ARCH}.tgz\" | "
+                  "curl -fsSL --retry 4 --retry-delay 2 --connect-timeout 15 "
+                  "\"https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-${ST_ARCH}.tgz\" | "
                   "tar -xz -C /tmp speedtest; "
                   "mv -f /tmp/speedtest /usr/local/bin/speedtest-bin; "
                   "chmod +x /usr/local/bin/speedtest-bin; "
@@ -664,6 +702,7 @@ jobs:
               print(f"   * Web Interface  : {link}", flush=True)
               print(f"   * Web Login      : Username: root  |  Password: {cred}", flush=True)
               print(f"   * Tunnel Bridge  : Isolated Docker Bridge -> 127.0.0.1:{INTERNAL_WEB_PORT} -> cloudflared (HTTP/2)", flush=True)
+              print(f"   * Container Image: {ACTIVE_IMAGE_TAG}", flush=True)
               print(f"   * Server PublicIP: {public_ip}", flush=True)
               print(f"{sub}", flush=True)
               print(f"   [SERVER HARDWARE & ISOLATED RESOURCES]", flush=True)
@@ -681,6 +720,18 @@ jobs:
               print(f"{sep}\n", flush=True)
               sys_log("STREAM", "Attaching full OS & tunnel logs to console...")
 
+          def boot_container_resilient(user_password: str) -> bool:
+              for boot_try in range(1, 3):
+                  spawn_container(user_password)
+                  if wait_for_internal_service(INTERNAL_WEB_PORT, max_sec=100):
+                      return True
+                  sys_log("WARN", f"Container startup probe failed on attempt {boot_try}/2.")
+                  dump_container_logs(tail=60)
+                  if boot_try == 1:
+                      sys_log("RECOVER", "Retrying container initialization cleanly...")
+                      time.sleep(3.0)
+              return False
+
           def main() -> int:
               signal.signal(signal.SIGINT, handle_exit)
               signal.signal(signal.SIGTERM, handle_exit)
@@ -690,16 +741,11 @@ jobs:
               setup_swap_and_oom_guard()
               tune_system_and_network()
               prepare_cloudflared()
-
-              sys_log("PULL", f"Retrieving {IMAGE_TAG}...")
-              subprocess.run(["sudo", "docker", "pull", IMAGE_TAG], check=True)
+              pull_container_image()
 
               user_password = create_random_pass(20)
-              spawn_container(user_password)
-
-              if not wait_for_internal_service(INTERNAL_WEB_PORT, max_sec=100):
-                  sys_log("FATAL", "Internal Selkies web server failed to start within 100s.")
-                  dump_container_logs(tail=60)
+              if not boot_container_resilient(user_password):
+                  sys_log("FATAL", "Internal Selkies web server failed to start after 2 attempts.")
                   return 1
 
               ensure_desktop_session_healthy()
@@ -727,7 +773,6 @@ jobs:
 
                       disk_overflow_guardian()
 
-                      # پایش سلامت کانتینر با آستانه تحمل خطای موقت هنگام فشار CPU
                       try:
                           inspect_res = execute_sh(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER_NAME], sudo=True, check=False)
                           is_running = (inspect_res.returncode == 0 and inspect_res.stdout.strip().lower() == "true")
@@ -742,15 +787,11 @@ jobs:
                               sys_log("RECOVER", "Webtop container dropped; rebuilding in isolated bridge...")
                               consecutive_container_failures = 0
                               stop_live_docker_stream()
-                              spawn_container(user_password)
-                              if wait_for_internal_service(INTERNAL_WEB_PORT, max_sec=100):
+                              if boot_container_resilient(user_password):
                                   ensure_desktop_session_healthy()
                                   configure_os_environment()
                                   start_live_docker_stream()
-                              else:
-                                  dump_container_logs(tail=40)
 
-                      # پایش وضعیت پروسه و تست زنده تونل هر ۴۵ ثانیه (تحمل ۴ خطای متوالی در زمان شلوغی اکشنز)
                       tunnel_dead = (cloudflared_proc is None or cloudflared_proc.poll() is not None)
                       if not tunnel_dead and (now - last_public_probe >= 45.0):
                           last_public_probe = now
