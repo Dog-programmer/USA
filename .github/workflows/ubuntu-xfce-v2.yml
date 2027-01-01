@@ -32,6 +32,7 @@ jobs:
           import secrets
           import shutil
           import signal
+          import textwrap
           import threading
           import subprocess
           import urllib.request
@@ -214,73 +215,74 @@ jobs:
           def ensure_desktop_session_healthy() -> None:
               """تضمین بالا آمدن کامل تمام اجزای XFCE (پنل، آیکون/تنظیمات، مدیر پنجره و دسکتاپ)"""
               sys_log("DESKTOP-CHECK", "Verifying XFCE session, panel, theme daemon, and window manager...")
-              desktop_script = r"""
-export DISPLAY=:1
-has_all() {
-  pgrep -u abc -x xfwm4 >/dev/null 2>&1 && \
-  pgrep -u abc -x xfce4-panel >/dev/null 2>&1 && \
-  pgrep -u abc -x xfsettingsd >/dev/null 2>&1 && \
-  pgrep -u abc -x xfdesktop >/dev/null 2>&1
-}
+              desktop_script = textwrap.dedent(r"""
+                  export DISPLAY=:1
+                  has_all() {
+                    pgrep -u abc -x xfwm4 >/dev/null 2>&1 && \
+                    pgrep -u abc -x xfce4-panel >/dev/null 2>&1 && \
+                    pgrep -u abc -x xfsettingsd >/dev/null 2>&1 && \
+                    pgrep -u abc -x xfdesktop >/dev/null 2>&1
+                  }
 
-for i in $(seq 1 12); do
-  if has_all; then
-    break
-  fi
-  sleep 2
-done
+                  for i in $(seq 1 12); do
+                    if has_all; then
+                      break
+                    fi
+                    sleep 2
+                  done
 
-if ! has_all; then
-  if [ -d /defaults/xfce ] && [ ! -d /config/.config/xfce4 ]; then
-    mkdir -p /config/.config/xfce4
-    cp -rn /defaults/xfce/* /config/.config/xfce4/ 2>/dev/null || true
-    chown -R 1000:1000 /config/.config
-  fi
+                  if ! has_all; then
+                    if [ -d /defaults/xfce ] && [ ! -d /config/.config/xfce4 ]; then
+                      mkdir -p /config/.config/xfce4
+                      cp -rn /defaults/xfce/* /config/.config/xfce4/ 2>/dev/null || true
+                      chown -R 1000:1000 /config/.config
+                    fi
 
-  SES_PID=$(pgrep -u abc -n -f "xfce4-session|xfdesktop|dbus-daemon" || true)
-  DBUS_VAL=""
-  XDG_VAL="/config/.XDG"
-  if [ -n "$SES_PID" ] && [ -r "/proc/$SES_PID/environ" ]; then
-    DBUS_VAL=$(tr '\0' '\n' < "/proc/$SES_PID/environ" | grep '^DBUS_SESSION_BUS_ADDRESS=' | head -n1 | cut -d= -f2- || true)
-    FOUND_XDG=$(tr '\0' '\n' < "/proc/$SES_PID/environ" | grep '^XDG_RUNTIME_DIR=' | head -n1 | cut -d= -f2- || true)
-    [ -n "$FOUND_XDG" ] && XDG_VAL="$FOUND_XDG"
-  fi
+                    SES_PID=$(pgrep -u abc -n -f "xfce4-session|xfdesktop|dbus-daemon" || true)
+                    DBUS_VAL=""
+                    XDG_VAL="/config/.XDG"
+                    if [ -n "$SES_PID" ] && [ -r "/proc/$SES_PID/environ" ]; then
+                      DBUS_VAL=$(tr '\0' '\n' < "/proc/$SES_PID/environ" | grep '^DBUS_SESSION_BUS_ADDRESS=' | head -n1 | cut -d= -f2- || true)
+                      FOUND_XDG=$(tr '\0' '\n' < "/proc/$SES_PID/environ" | grep '^XDG_RUNTIME_DIR=' | head -n1 | cut -d= -f2- || true)
+                      [ -n "$FOUND_XDG" ] && XDG_VAL="$FOUND_XDG"
+                    fi
 
-  if [ -z "$DBUS_VAL" ]; then
-    mkdir -p "$XDG_VAL"
-    chown -R 1000:1000 "$XDG_VAL"
-    if [ -S "$XDG_VAL/bus" ]; then
-      DBUS_VAL="unix:path=$XDG_VAL/bus"
-    else
-      su -s /bin/bash abc -c "dbus-daemon --session --fork --address=unix:path=$XDG_VAL/bus" >/dev/null 2>&1 || true
-      [ -S "$XDG_VAL/bus" ] && DBUS_VAL="unix:path=$XDG_VAL/bus"
-    fi
-  fi
+                    if [ -z "$DBUS_VAL" ]; then
+                      mkdir -p "$XDG_VAL"
+                      chown -R 1000:1000 "$XDG_VAL"
+                      if [ -S "$XDG_VAL/bus" ]; then
+                        DBUS_VAL="unix:path=$XDG_VAL/bus"
+                      else
+                        su -s /bin/bash abc -c "dbus-daemon --session --fork --address=unix:path=$XDG_VAL/bus" >/dev/null 2>&1 || true
+                        [ -S "$XDG_VAL/bus" ] && DBUS_VAL="unix:path=$XDG_VAL/bus"
+                      fi
+                    fi
 
-  run_as_abc() {
-    su -s /bin/bash abc -c "export DISPLAY=:1 HOME=/config XDG_CONFIG_HOME=/config/.config XDG_CACHE_HOME=/config/.cache XDG_DATA_HOME=/config/.local/share XDG_RUNTIME_DIR='$XDG_VAL' DBUS_SESSION_BUS_ADDRESS='$DBUS_VAL'; nohup $1 >/tmp/xfce_heal.log 2>&1 &"
-  }
+                    run_as_abc() {
+                      su -s /bin/bash abc -c "export DISPLAY=:1 HOME=/config XDG_CONFIG_HOME=/config/.config XDG_CACHE_HOME=/config/.cache XDG_DATA_HOME=/config/.local/share XDG_RUNTIME_DIR='$XDG_VAL' DBUS_SESSION_BUS_ADDRESS='$DBUS_VAL'; nohup $1 >>/tmp/xfce_heal.log 2>&1 &"
+                    }
 
-  pgrep -u abc -x xfsettingsd >/dev/null 2>&1 || run_as_abc "xfsettingsd --daemon --replace"
-  sleep 1
-  pgrep -u abc -x xfwm4 >/dev/null 2>&1 || run_as_abc "xfwm4 --daemon"
-  sleep 1
-  pgrep -u abc -x xfce4-panel >/dev/null 2>&1 || run_as_abc "xfce4-panel"
-  sleep 1
-  pgrep -u abc -x xfdesktop >/dev/null 2>&1 || run_as_abc "xfdesktop"
-  sleep 3
-fi
+                    pgrep -u abc -x xfsettingsd >/dev/null 2>&1 || run_as_abc "xfsettingsd --daemon --replace"
+                    sleep 1
+                    pgrep -u abc -x xfwm4 >/dev/null 2>&1 || run_as_abc "xfwm4 --daemon"
+                    sleep 1
+                    pgrep -u abc -x xfce4-panel >/dev/null 2>&1 || run_as_abc "xfce4-panel"
+                    sleep 1
+                    pgrep -u abc -x xfdesktop >/dev/null 2>&1 || run_as_abc "xfdesktop"
+                    sleep 3
+                  fi
 
-STATUS_LINE=""
-for p in xfwm4 xfce4-panel xfsettingsd xfdesktop; do
-  if pgrep -u abc -x "$p" >/dev/null 2>&1; then
-    STATUS_LINE="$STATUS_LINE $p=OK"
-  else
-    STATUS_LINE="$STATUS_LINE $p=MISSING"
-  fi
-done
-echo "PROCESSES:$STATUS_LINE"
-"""
+                  STATUS_LINE=""
+                  for p in xfwm4 xfce4-panel xfsettingsd xfdesktop; do
+                    if pgrep -u abc -x "$p" >/dev/null 2>&1; then
+                      STATUS_LINE="$STATUS_LINE $p=OK"
+                    else
+                      STATUS_LINE="$STATUS_LINE $p=MISSING"
+                    fi
+                  done
+                  echo "PROCESSES:$STATUS_LINE"
+              """).lstrip("\n")
+
               cmd = ["sudo", "docker", "exec", "-i", CONTAINER_NAME, "bash", "-s"] if os.geteuid() != 0 else ["docker", "exec", "-i", CONTAINER_NAME, "bash", "-s"]
               res = subprocess.run(cmd, input=desktop_script, text=True, capture_output=True, check=False)
               out = (res.stdout or "").strip()
